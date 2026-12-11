@@ -80,9 +80,11 @@ public final class MainActivity extends Activity implements LocationListener {
                 double elapsed = simLastTick == 0 ? 0 : Math.min(2, (now - simLastTick) / 1000.0);
                 simLastTick = now;
                 if (map == null || !map.isDraggingSimulationMarker()) {
-                    simMeters = Math.min(engine.data.main.length(), simMeters + simSpeed * 1609.344 / 3600 * elapsed);
+                    simMeters = sim.advance(engine.data, simMeters, simSpeed * 1609.344 / 3600 * elapsed,
+                            engine.selected, engine.phase);
                 }
                 updateSimulation(false);
+                updateExitOffer();
             }
             refresh(false);
             handler.postDelayed(this, 1000);
@@ -96,6 +98,10 @@ public final class MainActivity extends Activity implements LocationListener {
     private boolean southbound;
     private boolean simEnabled, realSouthbound, realPacific;
     private double simMeters;
+    private final SimDrive sim = new SimDrive();
+    private AlertDialog exitOffer;
+    private TextView exitOfferText;
+    private Stop exitOfferStop;
     private int simSpeed = 60;
     private long simLastTick;
     private int reverseFixes;
@@ -441,7 +447,13 @@ public final class MainActivity extends Activity implements LocationListener {
             locationText = engine.history.size() > 15 ? "GPS active · ETA uses driving progress" : "GPS active · ETA based on route speeds";
             if (cue != null) maybeSpeak(cue);
         }
-        if (simEnabled) locationText = "Sim mode · " + simSpeed + " mph";
+        if (simEnabled) {
+            locationText = "Sim mode · " + simSpeed + " mph";
+            if (sim.parked()) locationText += " · at the stop";
+            else if (sim.leg == SimDrive.Leg.INBOUND) locationText += " · taking the exit";
+            else if (sim.leg == SimDrive.Leg.OUTBOUND) locationText += " · returning to route";
+            else if (sim.exitTaken()) locationText += " · exit ahead";
+        }
         status.setText(locationText);
         gpsAction.setVisibility(gps || simEnabled ? View.GONE : View.VISIBLE);
         gpsAction.setText(!hasGpsPermission() ? "Enable GPS"
@@ -856,6 +868,8 @@ public final class MainActivity extends Activity implements LocationListener {
         }
         simEnabled = enabled;
         reverseFixes = 0;
+        sim.reset();
+        closeExitOffer();
         createEngine();
         if (enabled) {
             simMeters = engine.progress;
@@ -914,6 +928,45 @@ public final class MainActivity extends Activity implements LocationListener {
         dialog.show();
     }
 
+    /** In Sim mode, offers to take the selected stop's exit within its last 30 seconds of approach. */
+    private void updateExitOffer() {
+        double speed = simSpeed * 1609.344 / 3600;
+        if (exitOffer != null && exitOffer.isShowing()) {
+            if (!simEnabled || engine.selected != exitOfferStop || !sim.exitStillAhead(exitOfferStop, simMeters)) {
+                closeExitOffer();
+            } else {
+                exitOfferText.setText(exitOfferMessage(exitOfferStop, speed));
+            }
+            return;
+        }
+        if (!simEnabled || !sim.shouldOfferExit(engine.selected, engine.phase, simMeters, speed)) return;
+        Stop stop = engine.selected;
+        sim.offered = stop;
+        exitOfferStop = stop;
+        LinearLayout area = column();
+        area.setPadding(dp(20), dp(8), dp(20), dp(8));
+        exitOfferText = text(exitOfferMessage(stop, speed), 16, palette.text(), false);
+        area.addView(exitOfferText);
+        exitOffer = modal("Take the exit?", area);
+        exitOffer.setButton(AlertDialog.BUTTON_POSITIVE, "Take exit", (d, w) -> {
+            if (engine.selected == stop && sim.exitStillAhead(stop, simMeters)) sim.takeExit(stop);
+            refresh(true);
+        });
+        exitOffer.setButton(AlertDialog.BUTTON_NEGATIVE, "Stay on route", (d, w) -> {});
+        exitOffer.show();
+    }
+
+    private String exitOfferMessage(Stop stop, double speed) {
+        long seconds = Math.max(0, Math.round(SimDrive.secondsToExit(stop, simMeters, speed)));
+        return "The exit for " + stop.name + " is in " + seconds + " s. Take it in the simulation?";
+    }
+
+    private void closeExitOffer() {
+        if (exitOffer != null && exitOffer.isShowing()) exitOffer.dismiss();
+        exitOffer = null;
+        exitOfferStop = null;
+    }
+
     private void setSimulationDirection(double heading) {
         if (!simEnabled) return;
         Point here = engine.data.main.pointAt(simMeters);
@@ -941,8 +994,14 @@ public final class MainActivity extends Activity implements LocationListener {
     private void updateSimulation(boolean moved) {
         if (!simEnabled || engine == null) return;
         engine.simulationSpeed = simSpeed * 1609.344 / 3600;
-        Point point = engine.data.main.pointAt(simMeters);
-        Point ahead = engine.data.main.pointAt(Math.min(engine.data.main.length(), simMeters + 30));
+        if (moved) {
+            sim.reset();
+            closeExitOffer();
+        }
+        Route route = sim.route(engine.data);
+        double along = sim.along(simMeters);
+        Point point = route.pointAt(along);
+        Point ahead = route.pointAt(Math.min(route.length(), along + 30));
         float[] distance = new float[1];
         Location.distanceBetween(point.lat(), point.lon(), ahead.lat(), ahead.lon(), distance);
         Location synthetic = new Location("simulation");
@@ -951,7 +1010,7 @@ public final class MainActivity extends Activity implements LocationListener {
         synthetic.setAccuracy(4);
         synthetic.setTime(System.currentTimeMillis());
         synthetic.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
-        synthetic.setSpeed((float) (simSpeed * 1609.344 / 3600));
+        synthetic.setSpeed(sim.parked() ? 0 : (float) (simSpeed * 1609.344 / 3600));
         if (distance[0] > 1) {
             Location next = new Location("simulation");
             next.setLatitude(ahead.lat());
@@ -1213,6 +1272,7 @@ public final class MainActivity extends Activity implements LocationListener {
     }
 
     @Override protected void onDestroy() {
+        closeExitOffer();
         if (speech != null) speech.shutdown();
         super.onDestroy();
     }
