@@ -75,6 +75,15 @@ public final class MainActivity extends Activity implements LocationListener {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable tick = new Runnable() {
         @Override public void run() {
+            if (simEnabled && engine != null && foreground) {
+                long now = SystemClock.elapsedRealtime();
+                double elapsed = simLastTick == 0 ? 0 : Math.min(2, (now - simLastTick) / 1000.0);
+                simLastTick = now;
+                if (map == null || !map.isDraggingSimulationMarker()) {
+                    simMeters = Math.min(engine.data.main.length(), simMeters + simSpeed * 1609.344 / 3600 * elapsed);
+                }
+                updateSimulation(false);
+            }
             refresh(false);
             handler.postDelayed(this, 1000);
         }
@@ -85,6 +94,12 @@ public final class MainActivity extends Activity implements LocationListener {
     private record RoutePair(TripData peaceArch, TripData pacificHighway) {}
     private RoutePair northTrips, southTrips;
     private boolean southbound;
+    private boolean simEnabled, realSouthbound, realPacific;
+    private double simMeters;
+    private int simSpeed = 60;
+    private long simLastTick;
+    private int reverseFixes;
+    private long reverseStarted;
     private boolean usePacific, voiceEnabled, listening, offlineVoice, foreground;
     private boolean darkMode;
     private Palette palette;
@@ -108,7 +123,7 @@ public final class MainActivity extends Activity implements LocationListener {
     private TextView planDescription, listTitle, directionButton, areaButton;
     private final List<TextView> filterButtons = new ArrayList<>();
     private final Map<String, Integer> stopColors = new HashMap<>();
-    private boolean updatingCards, compactPortrait;
+    private boolean updatingCards, compactPortrait, scrollToNearest = true;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -153,6 +168,7 @@ public final class MainActivity extends Activity implements LocationListener {
         engine.borderDelay = preferences.getInt("borderDelay", 0);
         String prefix = (southbound ? "south." : "") + (usePacific ? "pacific." : "peace.");
         engine.progress = TripData.clamp(preferences.getFloat(prefix + "progress", 0), 0, engine.data.main.length());
+        engine.requiredSkipped = preferences.getBoolean(prefix + "requiredSkipped", false);
         String stopId = preferences.getString(prefix + "stop", "");
         for (Stop stop : engine.data.stops) {
             if (stop.id.equals(stopId)) {
@@ -161,15 +177,17 @@ public final class MainActivity extends Activity implements LocationListener {
                 break;
             }
         }
+        engine.ensureRequiredStop();
         lastSpoken = "";
     }
 
     private void saveProgress() {
-        if (engine == null) return;
+        if (engine == null || simEnabled) return;
         String prefix = (southbound ? "south." : "") + (usePacific ? "pacific." : "peace.");
         preferences.edit().putFloat(prefix + "progress", (float) engine.progress)
                 .putString(prefix + "stop", engine.selected == null ? "" : engine.selected.id)
-                .putString(prefix + "phase", engine.phase.name()).apply();
+                .putString(prefix + "phase", engine.phase.name())
+                .putBoolean(prefix + "requiredSkipped", engine.requiredSkipped).apply();
     }
 
     private void applyAppearance() {
@@ -261,6 +279,8 @@ public final class MainActivity extends Activity implements LocationListener {
         if (map == null) map = new CorridorMap(this);
         if (map.getParent() instanceof ViewGroup parent) parent.removeView(map);
         map.setDarkMode(darkMode);
+        map.setSimulation(simEnabled, position -> { simMeters = position; updateSimulation(true); },
+                this::showSimulationControls, this::setSimulationDirection);
         android.widget.FrameLayout mapFrame = new android.widget.FrameLayout(this);
         mapFrame.addView(map, new android.widget.FrameLayout.LayoutParams(-1, -1));
         TextView zoom = control("Zoom", v -> {
@@ -307,8 +327,11 @@ public final class MainActivity extends Activity implements LocationListener {
             if (engine.phase == Phase.STOPPED) {
                 engine.resumeTrip();
                 map.setOverview(false);
+            } else if (engine.selected != null && engine.selected.required) {
+                engine.skipRequiredStop();
             } else {
                 engine.cancelStop();
+                engine.ensureRequiredStop();
             }
             lastSpoken = "";
             saveProgress();
@@ -418,22 +441,37 @@ public final class MainActivity extends Activity implements LocationListener {
             locationText = engine.history.size() > 15 ? "GPS active · ETA uses driving progress" : "GPS active · ETA based on route speeds";
             if (cue != null) maybeSpeak(cue);
         }
+        if (simEnabled) locationText = "Sim mode · " + simSpeed + " mph";
         status.setText(locationText);
-        gpsAction.setVisibility(gps ? View.GONE : View.VISIBLE);
+        gpsAction.setVisibility(gps || simEnabled ? View.GONE : View.VISIBLE);
         gpsAction.setText(!hasGpsPermission() ? "Enable GPS"
                 : !locations.isProviderEnabled(LocationManager.GPS_PROVIDER) ? "Location on" : "GPS help");
 
         ((View) stopSummary.getParent()).setVisibility(engine.selected == null ? View.GONE : View.VISIBLE);
         if (engine.selected != null) {
             Option chosen = engine.option(engine.selected, base);
-            stopSummary.setText(engine.selected.name + (chosen.directDistance() || engine.phase == Phase.STOPPED || engine.phase == Phase.RETURN
+            stopSummary.setText((engine.selected.required ? "Required · " : "") + engine.selected.name + (chosen.directDistance() || engine.phase == Phase.STOPPED || engine.phase == Phase.RETURN
                     ? "" : " · " + etaText(chosen)));
-            navigationAction.setText(engine.phase == Phase.STOPPED ? "Resume drive" : "Cancel stop");
+            navigationAction.setText(engine.phase == Phase.STOPPED ? "Resume drive"
+                    : engine.selected.required ? "Skip stop" : "Cancel stop");
+        }
+
+        if (gps && engine.onRoute) {
+            List<Option> ahead = engine.upcoming(base, filter);
+            Option nearest = ahead.stream().min(Comparator.comparingDouble(Option::meters)).orElse(null);
+            if (engine.selected != null && engine.phase != Phase.RETURN && engine.phase != Phase.STOPPED) {
+                Option chosen = engine.option(engine.selected, base);
+                if (nearest == null || chosen.meters() < nearest.meters()) nearest = chosen;
+            }
+            map.setNextStop(nearest == null ? null
+                    : new CorridorMap.Marker(nearest.stop().point, stopColor(nearest.stop().id)));
+        } else {
+            map.setNextStop(null);
         }
 
         long now = SystemClock.elapsedRealtime();
         String listState = filter + "/" + gps + "/" + direct + "/" + engine.phase + "/" + (engine.selected == null ? "" : engine.selected.id)
-                + "/" + areaIndex + "/" + southbound + "/" + usePacific;
+                + "/" + areaIndex + "/" + southbound + "/" + usePacific + "/" + simEnabled;
         if (forceList || !listState.equals(renderedListState) || now - lastListRender > 11_000) {
             renderedListState = listState;
             lastListRender = now;
@@ -503,6 +541,8 @@ public final class MainActivity extends Activity implements LocationListener {
             }
             options.sort(Comparator.comparingDouble(Option::meters));
         }
+        options = new ArrayList<>(options);
+        options.sort(Comparator.comparingDouble(Option::meters).reversed());
         List<String> ids = new ArrayList<>();
         for (Option option : options) ids.add(option.stop().id);
         boolean rebuilt = !ids.equals(displayedStopIds) || list.getChildCount() == 0
@@ -580,7 +620,12 @@ public final class MainActivity extends Activity implements LocationListener {
         }
         scroll.post(() -> {
             if (scroll != listScroll) return;
-            scroll.scrollTo(0, scrollY);
+            if (scrollToNearest) {
+                scroll.fullScroll(View.FOCUS_DOWN);
+                scrollToNearest = false;
+            } else {
+                scroll.scrollTo(0, scrollY);
+            }
             updatingCards = false;
             if (map.isFramingStops()) frameVisibleStops();
         });
@@ -599,7 +644,7 @@ public final class MainActivity extends Activity implements LocationListener {
 
     private void resetListScroll() {
         updatingCards = true;
-        listScroll.scrollTo(0, 0);
+        scrollToNearest = true;
     }
 
     private void frameVisibleStops() {
@@ -639,6 +684,9 @@ public final class MainActivity extends Activity implements LocationListener {
         LinearLayout dialog = column();
         dialog.setPadding(dp(20), dp(5), dp(20), dp(10));
         dialog.addView(text(stop.address + ", " + stop.town, 15, palette.text(), false));
+        if (stop.required) {
+            dialog.addView(text("Required stop · confirm multi-day parking separately", 14, palette.amber(), true));
+        }
         String arrival = option.directDistance() ? shortDistance(option.meters(), stop.bc) + " straight-line from you"
                 : "ETA " + etaText(option) + " · " + minutes(option.travelSeconds());
         dialog.addView(text(arrival, 16, palette.accent(), true));
@@ -703,6 +751,16 @@ public final class MainActivity extends Activity implements LocationListener {
         LinearLayout area = column();
         area.setPadding(dp(16), dp(5), dp(16), dp(12));
         AlertDialog modal = modal("Trip settings", area);
+        android.widget.Switch simulator = toggle("Sim mode", simEnabled, area);
+        simulator.setOnCheckedChangeListener((button, checked) -> {
+            modal.dismiss();
+            setSimulation(checked);
+            if (checked) showSimulationControls();
+        });
+        if (simEnabled) area.addView(control("Simulation controls", v -> {
+            modal.dismiss();
+            showSimulationControls();
+        }));
         android.widget.Switch appearance = toggle("Dark mode", darkMode, area);
         appearance.setOnCheckedChangeListener((button, checked) -> {
             int scroll = listScroll.getScrollY();
@@ -786,6 +844,174 @@ public final class MainActivity extends Activity implements LocationListener {
         return item;
     }
 
+    private void setSimulation(boolean enabled) {
+        if (enabled == simEnabled) return;
+        if (enabled) {
+            saveProgress();
+            realSouthbound = southbound;
+            realPacific = usePacific;
+        } else {
+            southbound = realSouthbound;
+            usePacific = realPacific;
+        }
+        simEnabled = enabled;
+        reverseFixes = 0;
+        createEngine();
+        if (enabled) {
+            simMeters = engine.progress;
+            simLastTick = SystemClock.elapsedRealtime();
+            updateSimulation(true);
+        } else {
+            engine.clearFix();
+            startLocation();
+            try {
+                Location last = hasGpsPermission() ? locations.getLastKnownLocation(LocationManager.GPS_PROVIDER) : null;
+                if (last != null) engine.accept(last);
+            } catch (SecurityException ignored) {}
+        }
+        map.setSimulation(enabled, position -> { simMeters = position; updateSimulation(true); },
+                this::showSimulationControls, this::setSimulationDirection);
+        map.setOverview(false);
+        resetListScroll();
+        refresh(true);
+    }
+
+    private void showSimulationControls() {
+        LinearLayout area = column();
+        area.setPadding(dp(20), dp(8), dp(20), dp(8));
+        area.addView(text("Tap the marker for speed. Drag it to move. Hold and drag to set direction.", 15, palette.text(), false));
+        TextView speedLabel = text("", 16, palette.text(), true);
+        area.addView(speedLabel);
+        android.widget.SeekBar speed = new android.widget.SeekBar(themedContext);
+        speed.setMax(85);
+        speed.setProgress(simSpeed);
+        speedLabel.setText("Speed " + simSpeed + " mph");
+        speed.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(android.widget.SeekBar bar, int value, boolean fromUser) {
+                simSpeed = value;
+                speedLabel.setText("Speed " + value + " mph");
+                simLastTick = SystemClock.elapsedRealtime();
+                refresh(true);
+            }
+            public void onStartTrackingTouch(android.widget.SeekBar bar) {}
+            public void onStopTrackingTouch(android.widget.SeekBar bar) {}
+        });
+        area.addView(speed);
+        AlertDialog dialog = modal("Sim mode", area);
+        area.addView(control("Turn around", v -> {
+            Point position = engine.data.main.pointAt(simMeters);
+            changeDirection(!southbound, null);
+            Match match = engine.data.main.match(position.lat(), position.lon(), Double.NaN,
+                    Double.NaN, 0, engine.data.main.length() + 1);
+            simMeters = match.meters();
+            simLastTick = SystemClock.elapsedRealtime();
+            updateSimulation(true);
+            dialog.dismiss();
+            showSimulationControls();
+        }));
+        dialog.setButton(AlertDialog.BUTTON_NEGATIVE, "Close", (d, w) -> {});
+        dialog.setButton(AlertDialog.BUTTON_NEUTRAL, "Exit Sim", (d, w) -> setSimulation(false));
+        dialog.show();
+    }
+
+    private void setSimulationDirection(double heading) {
+        if (!simEnabled) return;
+        Point here = engine.data.main.pointAt(simMeters);
+        Point ahead = engine.data.main.pointAt(Math.min(engine.data.main.length(), simMeters + 80));
+        if (simMeters + 80 > engine.data.main.length()) {
+            here = engine.data.main.pointAt(Math.max(0, simMeters - 80));
+            ahead = engine.data.main.pointAt(simMeters);
+        }
+        Location from = new Location("simulation"), to = new Location("simulation");
+        from.setLatitude(here.lat());
+        from.setLongitude(here.lon());
+        to.setLatitude(ahead.lat());
+        to.setLongitude(ahead.lon());
+        double difference = Math.abs((heading - from.bearingTo(to) + 540) % 360 - 180);
+        if (difference > 90) {
+            Point position = engine.data.main.pointAt(simMeters);
+            changeDirection(!southbound, null);
+            Match match = engine.data.main.match(position.lat(), position.lon(), Double.NaN,
+                    Double.NaN, 0, engine.data.main.length() + 1);
+            simMeters = match.meters();
+            updateSimulation(true);
+        }
+    }
+
+    private void updateSimulation(boolean moved) {
+        if (!simEnabled || engine == null) return;
+        engine.simulationSpeed = simSpeed * 1609.344 / 3600;
+        Point point = engine.data.main.pointAt(simMeters);
+        Point ahead = engine.data.main.pointAt(Math.min(engine.data.main.length(), simMeters + 30));
+        float[] distance = new float[1];
+        Location.distanceBetween(point.lat(), point.lon(), ahead.lat(), ahead.lon(), distance);
+        Location synthetic = new Location("simulation");
+        synthetic.setLatitude(point.lat());
+        synthetic.setLongitude(point.lon());
+        synthetic.setAccuracy(4);
+        synthetic.setTime(System.currentTimeMillis());
+        synthetic.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
+        synthetic.setSpeed((float) (simSpeed * 1609.344 / 3600));
+        if (distance[0] > 1) {
+            Location next = new Location("simulation");
+            next.setLatitude(ahead.lat());
+            next.setLongitude(ahead.lon());
+            synthetic.setBearing(synthetic.bearingTo(next));
+        }
+        if (moved) {
+            engine.cancelStop();
+            engine.clearFix();
+            engine.progress = simMeters;
+            engine.ensureRequiredStop();
+        }
+        engine.accept(synthetic);
+        if (moved) {
+            simLastTick = SystemClock.elapsedRealtime();
+            resetListScroll();
+        }
+        refresh(true);
+    }
+
+    private void detectReverse(Location location) {
+        if (!location.hasAccuracy() || location.getAccuracy() > 70 || !location.hasBearing()
+                || location.getSpeed() < 4 || engine.phase != Phase.MAIN) {
+            reverseFixes = 0;
+            return;
+        }
+        Match current = engine.data.main.match(location.getLatitude(), location.getLongitude(),
+                Double.NaN, Double.NaN, 0, engine.data.main.length() + 1);
+        double delta = Math.abs((location.getBearing() - current.bearing() + 540) % 360 - 180);
+        if (current.error() > Math.max(60, location.getAccuracy() * 1.5) || delta < 130) {
+            reverseFixes = 0;
+            return;
+        }
+        if (reverseFixes++ == 0) reverseStarted = SystemClock.elapsedRealtime();
+        if (reverseFixes >= 3 && SystemClock.elapsedRealtime() - reverseStarted >= 3000) {
+            RoutePair other = southbound ? northTrips : southTrips;
+            TripData alternate = usePacific ? other.pacificHighway() : other.peaceArch();
+            Match match = alternate.main.match(location.getLatitude(), location.getLongitude(),
+                    location.getBearing(), Double.NaN, 0, alternate.main.length() + 1);
+            double angle = Math.abs((location.getBearing() - match.bearing() + 540) % 360 - 180);
+            if (match.error() < 120 && angle < 60) changeDirection(!southbound, location);
+            reverseFixes = 0;
+        }
+    }
+
+    private void changeDirection(boolean nextSouthbound, Location location) {
+        saveProgress();
+        southbound = nextSouthbound;
+        if (!simEnabled) preferences.edit().putBoolean("southbound", southbound).apply();
+        usePacific = preferredCrossing();
+        areaIndex = 0;
+        createEngine();
+        engine.cancelStop();
+        if (location != null) engine.accept(location);
+        else if (!simEnabled) engine.ensureRequiredStop();
+        resetListScroll();
+        map.setOverview(false);
+        refresh(true);
+    }
+
     private boolean preferredCrossing() {
         return preferences.getBoolean(southbound ? "south.pacific" : "pacific", false);
     }
@@ -800,11 +1026,16 @@ public final class MainActivity extends Activity implements LocationListener {
                             Location last = engine.fresh() ? engine.fix : null;
                             saveProgress();
                             southbound = nextSouthbound;
-                            preferences.edit().putBoolean("southbound", southbound).apply();
+                            if (!simEnabled) preferences.edit().putBoolean("southbound", southbound).apply();
                             usePacific = preferredCrossing();
                             areaIndex = 0;
                             createEngine();
-                            if (last != null) engine.accept(last);
+                            if (simEnabled && last != null) {
+                                Match match = engine.data.main.match(last.getLatitude(), last.getLongitude(),
+                                        Double.NaN, Double.NaN, 0, engine.data.main.length() + 1);
+                                simMeters = match.meters();
+                                updateSimulation(true);
+                            } else if (last != null) engine.accept(last);
                             resetListScroll();
                             map.setOverview(true);
                             refresh(true);
@@ -838,9 +1069,14 @@ public final class MainActivity extends Activity implements LocationListener {
         Location last = engine.fresh() ? engine.fix : null;
         saveProgress();
         usePacific = alternate;
-        preferences.edit().putBoolean(southbound ? "south.pacific" : "pacific", usePacific).apply();
+        if (!simEnabled) preferences.edit().putBoolean(southbound ? "south.pacific" : "pacific", usePacific).apply();
         createEngine();
-        if (last != null) engine.accept(last);
+        if (simEnabled && last != null) {
+            Match match = engine.data.main.match(last.getLatitude(), last.getLongitude(), Double.NaN,
+                    Double.NaN, 0, engine.data.main.length() + 1);
+            simMeters = match.meters();
+            updateSimulation(true);
+        } else if (last != null) engine.accept(last);
         map.setOverview(false);
         refresh(true);
     }
@@ -934,7 +1170,8 @@ public final class MainActivity extends Activity implements LocationListener {
     }
 
     @Override public void onLocationChanged(Location location) {
-        if (engine == null) return;
+        if (engine == null || simEnabled) return;
+        detectReverse(location);
         Stop oldStop = engine.selected;
         Phase oldPhase = engine.phase;
         engine.accept(location);
@@ -944,7 +1181,7 @@ public final class MainActivity extends Activity implements LocationListener {
 
     @Override public void onProviderEnabled(String provider) { refresh(true); }
     @Override public void onProviderDisabled(String provider) {
-        if (engine != null) engine.clearFix();
+        if (engine != null && !simEnabled) engine.clearFix();
         refresh(true);
     }
     @Override public void onStatusChanged(String provider, int status, Bundle extras) {}
@@ -960,6 +1197,7 @@ public final class MainActivity extends Activity implements LocationListener {
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
+        simLastTick = SystemClock.elapsedRealtime();
         handler.post(tick);
         startLocation();
     }

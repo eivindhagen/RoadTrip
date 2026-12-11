@@ -12,6 +12,7 @@ import android.view.GestureDetector;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.animation.AnimationUtils;
 
 import java.util.ArrayList;
@@ -46,7 +47,19 @@ final class CorridorMap extends View {
     private List<Marker> markers = Collections.emptyList();
     private List<Marker> framedMarkers = Collections.emptyList();
     private TripEngine engine;
-    private boolean overview, browsing, multiTouch;
+    private Marker nextStop;
+    private boolean overview, browsing, multiTouch, simulation, draggingPosition;
+    private java.util.function.DoubleConsumer simulationPosition, simulationDirection;
+    private Runnable simulationTap;
+    private boolean markerMoved, choosingDirection;
+    private float markerDownX, markerDownY, directionX, directionY;
+    private final Runnable beginDirection = () -> {
+        if (draggingPosition && !markerMoved) {
+            choosingDirection = true;
+            performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+            invalidate();
+        }
+    };
     private Camera stopCameraStart, stopCameraTarget;
     private long stopCameraStartedAt;
     private boolean keepCurrentDuringTransition;
@@ -114,6 +127,11 @@ final class CorridorMap extends View {
     void update(TripEngine engine, List<Marker> markers) {
         this.engine = engine;
         this.markers = markers;
+        invalidate();
+    }
+
+    void setNextStop(Marker marker) {
+        nextStop = marker;
         invalidate();
     }
 
@@ -189,9 +207,79 @@ final class CorridorMap extends View {
         }
     }
 
+    boolean isDraggingSimulationMarker() {
+        return draggingPosition;
+    }
+
+    void setSimulation(boolean enabled, java.util.function.DoubleConsumer onPosition,
+                       Runnable onTap, java.util.function.DoubleConsumer onDirection) {
+        simulation = enabled;
+        simulationPosition = onPosition;
+        simulationTap = onTap;
+        simulationDirection = onDirection;
+        if (!enabled) cancelMarkerGesture();
+        invalidate();
+    }
+
+    private void cancelMarkerGesture() {
+        removeCallbacks(beginDirection);
+        draggingPosition = false;
+        choosingDirection = false;
+        invalidate();
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) multiTouch = false;
+        int action = event.getActionMasked();
+        if (simulation && engine != null && action == MotionEvent.ACTION_DOWN && engine.fresh()) {
+            draggingPosition = Math.hypot(event.getX() - x(engine.fix.getLatitude(), engine.fix.getLongitude()),
+                    event.getY() - y(engine.fix.getLatitude(), engine.fix.getLongitude())) < dp(28);
+            if (draggingPosition) {
+                markerDownX = directionX = event.getX();
+                markerDownY = directionY = event.getY();
+                markerMoved = choosingDirection = false;
+                postDelayed(beginDirection, ViewConfiguration.getLongPressTimeout());
+                return true;
+            }
+        }
+        if (draggingPosition) {
+            if (event.getPointerCount() > 1 || action == MotionEvent.ACTION_CANCEL) {
+                cancelMarkerGesture();
+                return true;
+            }
+            float x = event.getX(), y = event.getY();
+            if (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP) {
+                float delta = (float) Math.hypot(x - markerDownX, y - markerDownY);
+                if (delta > ViewConfiguration.get(getContext()).getScaledTouchSlop()) {
+                    markerMoved = true;
+                    removeCallbacks(beginDirection);
+                }
+                if (choosingDirection) {
+                    directionX = x;
+                    directionY = y;
+                    invalidate();
+                    if (action == MotionEvent.ACTION_UP && delta >= dp(24) && simulationDirection != null) {
+                        double screenEast = x - markerDownX;
+                        double screenNorth = markerDownY - y;
+                        double east = screenEast * cos + screenNorth * sin;
+                        double north = -screenEast * sin + screenNorth * cos;
+                        simulationDirection.accept((Math.toDegrees(Math.atan2(east, north)) + 360) % 360);
+                    }
+                } else if (markerMoved) {
+                    double dx = (x - originX) / pixelsPerMeter;
+                    double dy = (originY - y) / pixelsPerMeter;
+                    double lat = centerLat + (-dx * sin + dy * cos) / 111195;
+                    double lon = centerLon + (dx * cos + dy * sin) / eastScale;
+                    Match match = engine.data.main.match(lat, lon, Double.NaN, Double.NaN, 0, engine.data.main.length() + 1);
+                    if (match.error() < dp(70) / pixelsPerMeter && simulationPosition != null) simulationPosition.accept(match.meters());
+                } else if (action == MotionEvent.ACTION_UP && simulationTap != null) {
+                    simulationTap.run();
+                }
+            }
+            if (action == MotionEvent.ACTION_UP) cancelMarkerGesture();
+            return true;
+        }
+        if (action == MotionEvent.ACTION_DOWN) multiTouch = false;
         if (event.getPointerCount() > 1) multiTouch = true;
         scaleDetector.onTouchEvent(event);
         dragDetector.onTouchEvent(event);
@@ -262,6 +350,11 @@ final class CorridorMap extends View {
                     coast ? palette.coastline() : major ? palette.road() : palette.localRoad(), major ? 1.65f : 1.1f);
         }
         drawTrip(canvas, main, current, gps, zoomedOut);
+        if (choosingDirection && markerMoved) {
+            paint.setColor(palette.position());
+            paint.setStrokeWidth(dp(3));
+            canvas.drawLine(markerDownX, markerDownY, directionX, directionY, paint);
+        }
         notifyManualViewport();
     }
 
@@ -276,7 +369,7 @@ final class CorridorMap extends View {
     }
 
     private void updateCamera(Route main, Point current, boolean gps) {
-        cameraAnchorY = overview ? 0.50f : 0.76f;
+        cameraAnchorY = overview ? 0.50f : 0.72f;
         if (overview) {
             centerLat = (main.lat[0] + main.lat[main.lat.length-1]) / 2;
             centerLon = -122.90;
@@ -299,6 +392,22 @@ final class CorridorMap extends View {
             }
             cos = Math.cos(Math.toRadians(heading));
             sin = Math.sin(Math.toRadians(heading));
+            if (gps && nextStop != null) {
+                Point stop = nextStop.point();
+                double scaleEast = 111195 * Math.cos(Math.toRadians(current.lat()));
+                double east = (stop.lon() - current.lon()) * scaleEast;
+                double north = (stop.lat() - current.lat()) * 111195;
+                double screenEast = east * cos - north * sin;
+                double screenNorth = east * sin + north * cos;
+                double marginX = getWidth() * 0.10 + dp(10);
+                double marginY = getHeight() * 0.10 + dp(10);
+                double usableX = Math.max(1, getWidth() * 0.5 - marginX);
+                double usableNorth = Math.max(1, getHeight() * cameraAnchorY - marginY);
+                double usableSouth = Math.max(1, getHeight() * (1 - cameraAnchorY) - marginY);
+                double xScale = usableX / Math.max(1, Math.abs(screenEast));
+                double yScale = (screenNorth >= 0 ? usableNorth : usableSouth) / Math.max(1, Math.abs(screenNorth));
+                pixelsPerMeter = (float) Math.min(pixelsPerMeter, Math.min(xScale, yScale));
+            }
         }
         eastScale = 111195 * Math.cos(Math.toRadians(centerLat));
     }
@@ -393,6 +502,10 @@ final class CorridorMap extends View {
         drawPlaceNames(canvas, main);
         if (selected != null && visible(selected.point, 10)) dot(canvas, selected.point, palette.service(), 7);
         drawMarkers(canvas, zoomedOut, gps ? current : null);
+        if (!overview && !isExploring() && nextStop != null && visible(nextStop.point(), 0)) {
+            markerDot(canvas, x(nextStop.point().lat(), nextStop.point().lon()),
+                    y(nextStop.point().lat(), nextStop.point().lon()), nextStop.color(), 6);
+        }
         if (gps && visible(current, 10)) {
             float px = x(current.lat(), current.lon()), py = y(current.lat(), current.lon());
             dot(canvas, current, palette.position(), 8);
@@ -407,7 +520,7 @@ final class CorridorMap extends View {
             } else {
                 canvas.drawCircle(px, py, dp(3), paint);
             }
-            label(canvas, "You", Math.min(px + dp(12), getWidth() - dp(28)),
+            label(canvas, simulation ? "Sim" : "You", Math.min(px + dp(12), getWidth() - dp(28)),
                     py < dp(64) ? py + dp(24) : py - dp(11), 12);
         }
         label(canvas, "© OpenStreetMap contributors", dp(8), getHeight() - dp(7), 9);

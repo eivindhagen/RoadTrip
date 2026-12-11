@@ -34,9 +34,14 @@ final class TripData {
     final boolean southbound;
 
     TripData(AssetManager assets, boolean southbound, boolean pacificHighway, List<Road> sharedRoads) throws Exception {
+        this(read(assets, packFile(southbound, pacificHighway)), southbound,
+                sharedRoads == null ? loadRoads(assets) : sharedRoads);
+    }
+
+    /** Parses a trip pack from its JSON text. Used directly by unit tests. */
+    TripData(String packJson, boolean southbound, List<Road> roads) throws Exception {
         this.southbound = southbound;
-        String filename = "trip" + (southbound ? "_south" : "") + (pacificHighway ? "_pacific" : "") + ".json";
-        JSONObject pack = new JSONObject(read(assets, filename));
+        JSONObject pack = new JSONObject(packJson);
         date = pack.getString("date");
         JSONObject route = pack.getJSONObject("route");
         main = new Route(route);
@@ -45,7 +50,11 @@ final class TripData {
         for (int i = 0; i < places.length(); i++) {
             stops.add(new Stop(places.getJSONObject(i)));
         }
-        roads = sharedRoads == null ? loadRoads(assets) : sharedRoads;
+        this.roads = roads;
+    }
+
+    static String packFile(boolean southbound, boolean pacificHighway) {
+        return "trip" + (southbound ? "_south" : "") + (pacificHighway ? "_pacific" : "") + ".json";
     }
 
     private static List<Road> loadRoads(AssetManager assets) throws IOException {
@@ -262,7 +271,7 @@ final class TripData {
         final Route inbound, outbound;
         final Point point;
         final double fork, rejoin;
-        final boolean bc;
+        final boolean bc, required;
 
         Stop(JSONObject json) throws Exception {
             id = json.getString("id");
@@ -291,6 +300,7 @@ final class TripData {
             fork = json.getDouble("fork");
             rejoin = json.getDouble("rejoin");
             bc = json.optBoolean("bc");
+            required = json.optBoolean("required");
         }
 
         ZonedDateTime local(Instant time) {
