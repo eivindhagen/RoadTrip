@@ -23,6 +23,12 @@ import static com.roadtrip.corridor.TripData.*;
 
 final class CorridorMap extends View {
     private static final long STOP_CAMERA_DURATION_MS = 250;
+    /** Invisible border, as a fraction of each side, that the position and next stop stay inside. */
+    static final float FOLLOW_BORDER = 0.10f;
+    /** Follow mode keeps the position in the bottom third, inside the border, leaving room ahead. */
+    static final float FOLLOW_ANCHOR = 0.76f;
+    /** Time constant for easing follow-mode zoom so it never jumps when the next stop changes. */
+    private static final double FOLLOW_EASE_MS = 80;
     private record Camera(double lat, double lon, double heading, float scale, float anchorY) {}
     private record Palette(int land, int road, int localRoad, int route, int secondaryRoute,
                            int service, int label, int coastline, int position) {}
@@ -63,7 +69,9 @@ final class CorridorMap extends View {
     private Camera stopCameraStart, stopCameraTarget;
     private long stopCameraStartedAt;
     private boolean keepCurrentDuringTransition;
-    private float cameraAnchorY = 0.76f;
+    private float cameraAnchorY = FOLLOW_ANCHOR;
+    private boolean followedLastFrame;
+    private long lastFollowFrame;
     private Palette palette = LIGHT;
     private Runnable viewportListener, manualViewportListener;
     private Camera reportedCamera;
@@ -334,6 +342,7 @@ final class CorridorMap extends View {
         originX = getWidth() * 0.50f;
         if (isFramingStops()) animateStopCamera(gps ? current : null);
         else if (!browsing) updateCamera(main, current, gps);
+        followedLastFrame = !overview && !browsing && !isFramingStops();
         originY = getHeight() * cameraAnchorY;
         if (gps && isFramingStops() && keepCurrentDuringTransition) keepPositionVisible(current);
 
@@ -369,8 +378,8 @@ final class CorridorMap extends View {
     }
 
     private void updateCamera(Route main, Point current, boolean gps) {
-        cameraAnchorY = overview ? 0.50f : 0.72f;
         if (overview) {
+            cameraAnchorY = 0.50f;
             centerLat = (main.lat[0] + main.lat[main.lat.length-1]) / 2;
             centerLon = -122.90;
             pixelsPerMeter = Math.min(getHeight() / 560000f, getWidth() / 116000f);
@@ -384,7 +393,7 @@ final class CorridorMap extends View {
             if (!branch && engine.selected != null && engine.selected.fork - engine.progress < 3000) {
                 lookAhead = 4000;
             }
-            pixelsPerMeter = (float) (getHeight() * 0.79 / lookAhead);
+            float targetScale = (float) (getHeight() * 0.79 / lookAhead);
             double heading = 0;
             if (gps && engine.onRoute) {
                 if (engine.branchMatch != null) heading = engine.branchMatch.bearing();
@@ -393,23 +402,60 @@ final class CorridorMap extends View {
             cos = Math.cos(Math.toRadians(heading));
             sin = Math.sin(Math.toRadians(heading));
             if (gps && nextStop != null) {
+                // Zoom out as needed so the next stop stays inside the border, measured from the
+                // position's place in the bottom third of the map.
                 Point stop = nextStop.point();
                 double scaleEast = 111195 * Math.cos(Math.toRadians(current.lat()));
                 double east = (stop.lon() - current.lon()) * scaleEast;
                 double north = (stop.lat() - current.lat()) * 111195;
                 double screenEast = east * cos - north * sin;
                 double screenNorth = east * sin + north * cos;
-                double marginX = getWidth() * 0.10 + dp(10);
-                double marginY = getHeight() * 0.10 + dp(10);
-                double usableX = Math.max(1, getWidth() * 0.5 - marginX);
-                double usableNorth = Math.max(1, getHeight() * cameraAnchorY - marginY);
-                double usableSouth = Math.max(1, getHeight() * (1 - cameraAnchorY) - marginY);
-                double xScale = usableX / Math.max(1, Math.abs(screenEast));
-                double yScale = (screenNorth >= 0 ? usableNorth : usableSouth) / Math.max(1, Math.abs(screenNorth));
-                pixelsPerMeter = (float) Math.min(pixelsPerMeter, Math.min(xScale, yScale));
+                targetScale = followScale(targetScale, screenEast, screenNorth, getWidth(), getHeight(), dp(10));
             }
+            easeFollowCamera(targetScale);
         }
         eastScale = 111195 * Math.cos(Math.toRadians(centerLat));
+    }
+
+    /**
+     * Largest scale, up to {@code scale}, that keeps a point {@code screenEast}/{@code screenNorth} meters from
+     * the position (in screen axes) inside the follow border, with the position at {@link #FOLLOW_ANCHOR}.
+     * {@code dotPadding} keeps the marker dot itself from touching the border.
+     */
+    static float followScale(float scale, double screenEast, double screenNorth, int width, int height,
+                             float dotPadding) {
+        double marginX = width * FOLLOW_BORDER + dotPadding;
+        double marginY = height * FOLLOW_BORDER + dotPadding;
+        double usableX = Math.max(1, width * 0.5 - marginX);
+        double usableNorth = Math.max(1, height * FOLLOW_ANCHOR - marginY);
+        double usableSouth = Math.max(1, height * (1 - FOLLOW_ANCHOR) - marginY);
+        double xScale = usableX / Math.max(1, Math.abs(screenEast));
+        double yScale = (screenNorth >= 0 ? usableNorth : usableSouth) / Math.max(1, Math.abs(screenNorth));
+        return (float) Math.min(scale, Math.min(xScale, yScale));
+    }
+
+    /** Eases zoom and anchor toward the follow-mode target, snapping when follow mode just began. */
+    private void easeFollowCamera(float targetScale) {
+        long now = AnimationUtils.currentAnimationTimeMillis();
+        boolean snap = !followedLastFrame || pixelsPerMeter <= 0 || lastFollowFrame == 0;
+        double elapsed = Math.min(250, Math.max(0, now - lastFollowFrame));
+        lastFollowFrame = now;
+        if (snap) {
+            pixelsPerMeter = targetScale;
+            cameraAnchorY = FOLLOW_ANCHOR;
+            return;
+        }
+        double blend = 1 - Math.exp(-elapsed / FOLLOW_EASE_MS);
+        // Zooming out is quicker, so a newly chosen far stop is not clipped for long.
+        if (targetScale < pixelsPerMeter) blend = 1 - Math.exp(-elapsed / (FOLLOW_EASE_MS / 2));
+        pixelsPerMeter = (float) Math.exp(interpolate(Math.log(pixelsPerMeter), Math.log(targetScale), blend));
+        cameraAnchorY = (float) interpolate(cameraAnchorY, FOLLOW_ANCHOR, blend);
+        if (Math.abs(pixelsPerMeter / targetScale - 1) > 0.002 || Math.abs(cameraAnchorY - FOLLOW_ANCHOR) > 0.001) {
+            postInvalidateOnAnimation();
+        } else {
+            pixelsPerMeter = targetScale;
+            cameraAnchorY = FOLLOW_ANCHOR;
+        }
     }
 
     private void animateStopCamera(Point current) {
