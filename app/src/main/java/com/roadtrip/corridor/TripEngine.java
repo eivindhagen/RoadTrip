@@ -36,12 +36,17 @@ final class TripEngine {
     double progress;
     long lastSample;
     Stop selected;
+    final Stop requiredStop;
     Phase phase = Phase.MAIN;
     int borderDelay;
     boolean adapter = true;
+    double simulationSpeed;
 
     TripEngine(TripData data) {
         this.data = data;
+        Stop required = null;
+        for (Stop stop : data.stops) if (stop.required) required = stop;
+        requiredStop = required;
     }
 
     boolean fresh() {
@@ -124,6 +129,7 @@ final class TripEngine {
         }
         progress = mainMatch.meters();
         destinationReached = data.main.length() - progress < 35;
+        ensureRequiredStop();
         sample(location.getElapsedRealtimeNanos() / 1_000_000);
     }
 
@@ -141,6 +147,7 @@ final class TripEngine {
     }
 
     double timeFactor() {
+        if (simulationSpeed > 0) return (data.main.length() / data.main.time()) / simulationSpeed;
         if (history.size() < 2) return 1;
         Reading first = history.peekFirst(), last = history.peekLast();
         double elapsed = (last.uptime() - first.uptime()) / 1000.0;
@@ -215,7 +222,7 @@ final class TripEngine {
         boolean direct = isAwayFromRoute();
         double start = phase == Phase.MAIN || selected == null ? progress : selected.rejoin;
         for (Stop stop : data.stops) {
-            if (stop == selected || (!direct && stop.fork < start - 20)) continue;
+            if (stop == selected || (!direct && stop.fork < start)) continue;
             Option option = option(stop, from);
             boolean include = switch (filter) {
                 case CHARGE -> option.charge() != Open.ABSENT;
@@ -243,6 +250,12 @@ final class TripEngine {
             return service == Open.OPEN ? 0 : service == Open.UNKNOWN ? 1 : 2;
         }).thenComparingLong(Option::travelSeconds));
         return options;
+    }
+
+    void ensureRequiredStop() {
+        if (requiredStop != null && selected == null && progress < requiredStop.fork) {
+            select(requiredStop);
+        }
     }
 
     void select(Stop stop) {

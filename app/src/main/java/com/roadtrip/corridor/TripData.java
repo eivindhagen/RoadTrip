@@ -262,7 +262,7 @@ final class TripData {
         final Route inbound, outbound;
         final Point point;
         final double fork, rejoin;
-        final boolean bc;
+        final boolean bc, required;
 
         Stop(JSONObject json) throws Exception {
             id = json.getString("id");
@@ -291,6 +291,7 @@ final class TripData {
             fork = json.getDouble("fork");
             rejoin = json.getDouble("rejoin");
             bc = json.optBoolean("bc");
+            required = json.optBoolean("required");
         }
 
         ZonedDateTime local(Instant time) {
