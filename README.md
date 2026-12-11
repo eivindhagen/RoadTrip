@@ -30,7 +30,7 @@ Use JDK 17 and Android SDK 35.
 ./gradlew :app:assembleDebug
 ```
 
-The APK is in `app/build/outputs/apk/debug/app-debug.apk`. To regenerate trip or map data, run `python3 scripts/build_trip.py` or `python3 scripts/build_map.py` with network access. Regenerating against today's upstream data may change geometries, hours, and station records.
+The APK is in `app/build/outputs/apk/debug/app-debug.apk`. Run the unit tests with `./gradlew :app:testDebugUnitTest`. GitHub Actions runs the tests and builds the APK for every pull request and push to `main`. Download the APK from the **RoadTrip-debug-apk** artifact on the workflow run. To regenerate trip or map data, run `python3 scripts/build_trip.py` or `python3 scripts/build_map.py` with network access. Regenerating against today's upstream data may change geometries, hours, and station records.
 
 Enable **Sim mode** in **Trip** to drag the Sim marker on the route and tap the marker to set a speed from 0 to 85 mph, and hold and drag it to choose the direction of travel. Use **Simulation controls** to change speed or turn around. Exit Sim to restore the prior trip and resume GPS. The simulated location advances while the app is in the foreground.
 
