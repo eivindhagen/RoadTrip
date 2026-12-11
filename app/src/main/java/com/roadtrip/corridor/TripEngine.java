@@ -37,6 +37,7 @@ final class TripEngine {
     long lastSample;
     Stop selected;
     final Stop requiredStop;
+    boolean requiredSkipped;
     Phase phase = Phase.MAIN;
     int borderDelay;
     boolean adapter = true;
@@ -253,12 +254,19 @@ final class TripEngine {
     }
 
     void ensureRequiredStop() {
-        if (requiredStop != null && selected == null && progress < requiredStop.fork) {
+        if (requiredStop != null && !requiredSkipped && selected == null && progress < requiredStop.fork) {
             select(requiredStop);
         }
     }
 
+    void skipRequiredStop() {
+        if (requiredStop == null) return;
+        requiredSkipped = true;
+        if (selected == requiredStop) cancelStop();
+    }
+
     void select(Stop stop) {
+        if (stop == requiredStop) requiredSkipped = false;
         selected = stop;
         phase = Phase.MAIN;
         branchMatch = null;

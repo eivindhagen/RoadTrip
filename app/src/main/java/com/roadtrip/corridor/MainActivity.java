@@ -168,6 +168,7 @@ public final class MainActivity extends Activity implements LocationListener {
         engine.borderDelay = preferences.getInt("borderDelay", 0);
         String prefix = (southbound ? "south." : "") + (usePacific ? "pacific." : "peace.");
         engine.progress = TripData.clamp(preferences.getFloat(prefix + "progress", 0), 0, engine.data.main.length());
+        engine.requiredSkipped = preferences.getBoolean(prefix + "requiredSkipped", false);
         String stopId = preferences.getString(prefix + "stop", "");
         for (Stop stop : engine.data.stops) {
             if (stop.id.equals(stopId)) {
@@ -185,7 +186,8 @@ public final class MainActivity extends Activity implements LocationListener {
         String prefix = (southbound ? "south." : "") + (usePacific ? "pacific." : "peace.");
         preferences.edit().putFloat(prefix + "progress", (float) engine.progress)
                 .putString(prefix + "stop", engine.selected == null ? "" : engine.selected.id)
-                .putString(prefix + "phase", engine.phase.name()).apply();
+                .putString(prefix + "phase", engine.phase.name())
+                .putBoolean(prefix + "requiredSkipped", engine.requiredSkipped).apply();
     }
 
     private void applyAppearance() {
@@ -325,6 +327,8 @@ public final class MainActivity extends Activity implements LocationListener {
             if (engine.phase == Phase.STOPPED) {
                 engine.resumeTrip();
                 map.setOverview(false);
+            } else if (engine.selected != null && engine.selected.required) {
+                engine.skipRequiredStop();
             } else {
                 engine.cancelStop();
                 engine.ensureRequiredStop();
@@ -448,8 +452,8 @@ public final class MainActivity extends Activity implements LocationListener {
             Option chosen = engine.option(engine.selected, base);
             stopSummary.setText((engine.selected.required ? "Required · " : "") + engine.selected.name + (chosen.directDistance() || engine.phase == Phase.STOPPED || engine.phase == Phase.RETURN
                     ? "" : " · " + etaText(chosen)));
-            navigationAction.setText(engine.phase == Phase.STOPPED ? "Resume drive" : "Cancel stop");
-            navigationAction.setVisibility(engine.selected.required && engine.phase != Phase.STOPPED ? View.GONE : View.VISIBLE);
+            navigationAction.setText(engine.phase == Phase.STOPPED ? "Resume drive"
+                    : engine.selected.required ? "Skip stop" : "Cancel stop");
         }
 
         if (gps && engine.onRoute) {
