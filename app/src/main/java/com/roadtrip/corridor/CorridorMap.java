@@ -54,6 +54,7 @@ final class CorridorMap extends View {
     private List<Marker> framedMarkers = Collections.emptyList();
     private TripEngine engine;
     private Marker nextStop;
+    private String simulationLabel = "Sim";
     private boolean overview, browsing, multiTouch, simulation, draggingPosition;
     private java.util.function.DoubleConsumer simulationPosition, simulationDirection;
     private Runnable simulationTap;
@@ -135,6 +136,12 @@ final class CorridorMap extends View {
     void update(TripEngine engine, List<Marker> markers) {
         this.engine = engine;
         this.markers = markers;
+        invalidate();
+    }
+
+    void setSimulationLabel(String label) {
+        if (label.equals(simulationLabel)) return;
+        simulationLabel = label;
         invalidate();
     }
 
@@ -571,7 +578,11 @@ final class CorridorMap extends View {
             } else {
                 canvas.drawCircle(px, py, dp(3), paint);
             }
-            label(canvas, simulation ? "Sim" : "You", Math.min(px + dp(12), getWidth() - dp(28)),
+            String name = simulation ? simulationLabel : "You";
+            paint.setTypeface(labelFont);
+            paint.setTextSize(dp(12));
+            float nameWidth = paint.measureText(name);
+            label(canvas, name, Math.max(dp(4), Math.min(px + dp(12), getWidth() - nameWidth - dp(6))),
                     py < dp(64) ? py + dp(24) : py - dp(11), 12);
         }
         label(canvas, "© OpenStreetMap contributors", dp(8), getHeight() - dp(7), 9);

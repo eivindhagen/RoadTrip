@@ -116,4 +116,18 @@ public class SimDriveTest {
         assertTrue(sim.exitStillAhead(stop, stop.fork - 1));
         assertFalse(sim.exitStillAhead(stop, stop.fork + 1));
     }
+
+    @Test
+    public void labelShowsNavigationAndDetourState() {
+        assertEquals("Sim", sim.label(null));
+        assertEquals("Sim - Nav", sim.label(stop));
+        sim.takeExit(stop);
+        assertEquals("Sim - Nav - Exit", sim.label(stop));
+        double at = sim.advance(data, stop.fork, 10, stop, Phase.MAIN);
+        assertEquals("Sim - Nav - Exit", sim.label(stop));
+        at = sim.advance(data, at, stop.inbound.length(), stop, Phase.TO_STOP);
+        assertEquals("Sim - Nav - Stop", sim.label(stop));
+        sim.advance(data, at, 0, stop, Phase.RETURN);
+        assertEquals("Sim - Nav - Return", sim.label(stop));
+    }
 }

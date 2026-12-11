@@ -448,6 +448,7 @@ public final class MainActivity extends Activity implements LocationListener {
             if (cue != null) maybeSpeak(cue);
         }
         if (simEnabled) {
+            map.setSimulationLabel(sim.label(engine.selected));
             locationText = "Sim mode · " + simSpeed + " mph";
             if (sim.parked()) locationText += " · at the stop";
             else if (sim.leg == SimDrive.Leg.INBOUND) locationText += " · taking the exit";

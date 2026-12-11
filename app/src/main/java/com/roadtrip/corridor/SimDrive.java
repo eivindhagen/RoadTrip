@@ -59,6 +59,17 @@ final class SimDrive {
         return leg == Leg.INBOUND && legMeters >= detour.inbound.length();
     }
 
+    /** Map label for the Sim marker: Sim, then Nav while navigating to a stop, then the detour leg. */
+    String label(Stop selected) {
+        if (selected == null && leg == Leg.MAIN) return "Sim";
+        if (parked()) return "Sim - Nav - Stop";
+        return switch (leg) {
+            case INBOUND -> "Sim - Nav - Exit";
+            case OUTBOUND -> "Sim - Nav - Return";
+            case MAIN -> exitTaken() ? "Sim - Nav - Exit" : "Sim - Nav";
+        };
+    }
+
     Route route(TripData data) {
         return switch (leg) {
             case MAIN -> data.main;
