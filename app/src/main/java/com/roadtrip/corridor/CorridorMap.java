@@ -340,11 +340,16 @@ final class CorridorMap extends View {
         boolean gps = engine.fresh();
         if (gps) current = new Point(engine.fix.getLatitude(), engine.fix.getLongitude());
         originX = getWidth() * 0.50f;
-        if (isFramingStops()) animateStopCamera(gps ? current : null);
+        // Hold the camera still while the Sim marker is dragged: moving the map under the finger would
+        // move the marker again and feed back into the drag.
+        boolean holdCamera = draggingPosition && pixelsPerMeter > 0;
+        if (holdCamera) {
+            // Keep the current camera.
+        } else if (isFramingStops()) animateStopCamera(gps ? current : null);
         else if (!browsing) updateCamera(main, current, gps);
-        followedLastFrame = !overview && !browsing && !isFramingStops();
+        if (!holdCamera) followedLastFrame = !overview && !browsing && !isFramingStops();
         originY = getHeight() * cameraAnchorY;
-        if (gps && isFramingStops() && keepCurrentDuringTransition) keepPositionVisible(current);
+        if (!holdCamera && gps && isFramingStops() && keepCurrentDuringTransition) keepPositionVisible(current);
 
         boolean zoomedOut = pixelsPerMeter < dp(0.004f);
         float pad = dp(36);
